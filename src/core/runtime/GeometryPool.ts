@@ -925,8 +925,12 @@ export class GeometryPool {
       })().compute(1);
       const passNode = Fn(() => {
         const item = workgroupId.x.add(workgroupId.y.mul(numWorkgroups.x)).toVar();
-        If(item.greaterThanEqual(atomicLoad(counter(cut, C_WORK)) as Node), () => {
-          Return();
+        // The dispatch is exact up to one row of workgroups; only a rounded-up one has some to skip. Checking always
+        // would make every invocation load the same atomic, and on Direct3D 12 those loads queue behind each other.
+        If(numWorkgroups.y.greaterThan(1), () => {
+          If(item.greaterThanEqual(atomicLoad(counter(cut, C_WORK)) as Node), () => {
+            Return();
+          });
         });
         const work = workList.element(item.add(cut * instanceCapacity)).toVar();
         const instanceId = work.x;
@@ -995,20 +999,26 @@ export class GeometryPool {
       })().compute(1);
 
     // ---------- 5. expand ----------
-    const expandPass = (cut: number) =>
-      Fn(() => {
+    const expandPass = (cut: number) => {
+      const shared = workgroupArray('uint', 2) as Node; // region start, triangle count
+      return Fn(() => {
         const at = workgroupId.x.add(workgroupId.y.mul(numWorkgroups.x)).toVar();
-        If(at.greaterThanEqual(atomicLoad(counter(cut, C_DRAWN)) as Node), () => {
-          Return();
-        });
         const drawSlot = at.add(cut * maxDrawn).toVar();
         const entry = drawListRead.element(drawSlot).toVar();
-        const slot = uint(instanceColumn(entry.x, 4).w).toVar();
-        const regionStart = (atomicLoad(meshStart(cut, slot, partOf(entry.w))) as Node).toVar();
+        // One invocation loads the atomics for its workgroup: thousands of loads of the same few counters queue behind
+        // each other on Direct3D 12. Workgroups past the drawn count (the dispatch is rounded up) get no triangles.
+        If(localId.x.equal(0), () => {
+          const slot = uint(instanceColumn(entry.x, 4).w).toVar();
+          const drawn = atomicLoad(counter(cut, C_DRAWN)) as Node;
+          shared.element(uint(0)).assign(atomicLoad(meshStart(cut, slot, partOf(entry.w))) as Node);
+          shared.element(uint(1)).assign(select(at.lessThan(drawn), entry.w.bitAnd(255), uint(0))); // the upper bits hold the blend range
+        });
+        workgroupBarrier();
+        const regionStart = shared.element(uint(0)).toVar();
+        const triangleCount = shared.element(uint(1)).toVar();
         const firstTriangle = info.element(entry.y).y.div(3).toVar();
         const base = drawSlot.shiftLeft(LOCAL_VERTEX_BITS).toVar();
         const buffer = indexBuffers[cut];
-        const triangleCount = entry.w.bitAnd(255).toVar(); // the upper bits hold the blend range
         Loop({ start: localId.x, end: triangleCount, type: 'uint', condition: '<', update: EXPAND_GROUP }, ({ i }: { i: Node }) => {
           const index = regionStart.add(entry.z).add(i.mul(3)).toVar();
           If(index.add(2).lessThan(uint(cutCapacity[cut])), () => {
@@ -1019,6 +1029,7 @@ export class GeometryPool {
           });
         });
       })().compute(expandArgsAttributes[cut] as unknown as number, [EXPAND_GROUP]);
+    };
 
     // ---------- capacity: redo an overflowing cut in the same frame, steer the threshold scale between frames ----------
     // A cut that does not fit its draw buffers would lose meshlets in arbitrary order (holes that flicker). The
